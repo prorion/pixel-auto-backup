@@ -41,7 +41,7 @@ public final class MainActivity extends Activity {
     private Button photos, pairButton;
     private TextView linkAction, newPc;
     private SharedPreferences prefs;
-    private boolean pairing, wantPhotos, formatting, showPairForm;
+    private boolean pairing, formatting, showPairForm;
 
     private final Runnable refresh = new Runnable() {
         @Override public void run() {
@@ -53,7 +53,6 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
         prefs=getSharedPreferences("job",MODE_PRIVATE);
-        wantPhotos=TransferService.ACTION_PHOTOS.equals(getIntent().getAction());
         getWindow().setStatusBarColor(PAPER);
         getWindow().setNavigationBarColor(PAPER);
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
@@ -180,10 +179,7 @@ public final class MainActivity extends Activity {
         diagnostics.setOnClickListener(v->showDiagnostics());
     }
 
-    @Override protected void onNewIntent(Intent intent) {
-        super.onNewIntent(intent);
-        wantPhotos=TransferService.ACTION_PHOTOS.equals(intent.getAction());
-    }
+
     @Override protected void onResume() { super.onResume(); main.removeCallbacks(refresh); main.post(refresh); }
     @Override protected void onPause() { main.removeCallbacks(refresh); super.onPause(); }
 
@@ -207,18 +203,10 @@ public final class MainActivity extends Activity {
                     s.copied,s.batchCount,s.copiedBytes/1e9,s.batchBytes/1e9):"진행 중인 전송 묶음 없음");
             note.setText(friendly(service.status()));
             checked.setText(service.lastChecked());
-            int count=service.received().size();
-            files.setText(count==0?"받은 영상 없음":"받은 영상 "+count+"개");
-            String prompt=service.consumePrompt();
-            if (ready && wantPhotos) {
-                wantPhotos=false;
-                openPhotos();
-            } else if (ready && !prompt.isEmpty()) {
-                new AlertDialog.Builder(this).setTitle("구글 포토를 열까요?")
-                        .setMessage("PC에서 전송을 시작했어요. 포토를 열면 원본 백업 확인을 시작해요.")
-                        .setPositiveButton("구글 포토 열기",(d,w)->openPhotos())
-                        .setNegativeButton("나중에",null).show();
-            }
+            int kept=0;
+            for (TransferService.Received file:service.received()) if (file.stage<3) kept++;
+            files.setText(kept==0?"폰에 남은 영상 없음":"폰에 받은 영상 "+kept+"개");
+
         } else {
             setChip(!paired?"연결 필요":stopped?"연결 멈춤":"연결 중…",GRAY);
             verified.setText("0");
@@ -228,7 +216,6 @@ public final class MainActivity extends Activity {
             note.setText(paired?"":"PC와 연결하면 진행 상황이 여기에 표시돼요.");
             checked.setText("");
             files.setText("받은 영상");
-            if (ready && wantPhotos) { wantPhotos=false; openPhotos(); }
         }
         photos.setEnabled(service!=null);
         photos.setAlpha(service!=null?1f:.45f);

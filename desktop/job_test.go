@@ -55,9 +55,24 @@ func TestRestartAndResumeRange(t *testing.T) {
 	}
 }
 
+func TestDefaultsForDedicatedPhone(t *testing.T) {
+	s := newState()
+	if !s.Settings.AutoClean || s.Settings.ReserveGB != 3 {
+		t.Fatalf("defaults: %+v", s.Settings)
+	}
+	s.Files = []*video{{ID: "a", Size: 200}}
+	s.Settings.ReserveGB = 0
+	s.reserve(500)
+	s.apply(report{Batch: 1, Files: map[string]int{"a": verified}})
+	if s.Active == nil || !s.Active.Cleanup {
+		t.Fatal("verified batch was not released for cleanup automatically")
+	}
+}
+
 func TestApprovalAndDuplicateReports(t *testing.T) {
 	s := newState()
 	s.Settings.ReserveGB = 0
+	s.Settings.AutoClean = false // manual approval path
 	s.Files = []*video{{ID: "a", Size: 200}, {ID: "b", Size: 300}, {ID: "c", Size: 600}}
 	s.reserve(500)
 	r := report{Batch: 1, Files: map[string]int{"a": verified, "b": copied, "c": verified}, Current: "a", Bytes: 100}

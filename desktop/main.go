@@ -215,17 +215,46 @@ func (c *controller) settings() settings {
 	return c.s.Settings
 }
 
+// usbReverse forwards the phone's localhost port to this PC over the USB cable.
+func usbReverse(dataPort int) error {
+	port := "tcp:" + strconv.Itoa(dataPort)
+	cmd := exec.Command("adb", "-d", "reverse", port, port)
+	hideConsole(cmd)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		detail := strings.TrimSpace(string(out))
+		if detail == "" {
+			detail = err.Error()
+		}
+		return fmt.Errorf("ADB와 USB 디버깅을 확인해 주세요. %s", detail)
+	}
+	return nil
+}
+
+// keepUSB restores the USB forward after the cable is replugged, the phone reboots or adb restarts:
+// whenever a USB-paired phone has gone quiet, it sets the forward up again.
+func (c *controller) keepUSB(done <-chan struct{}) {
+	tick := time.NewTicker(10 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-tick.C:
+		}
+		c.mu.Lock()
+		usb := c.s.Settings.Transport == "usb" && c.s.Device != ""
+		quiet := c.last.IsZero() || time.Since(c.last) > time.Duration(c.s.Settings.Interval*2)*time.Second
+		c.mu.Unlock()
+		if usb && quiet {
+			_ = usbReverse(c.dataPort)
+		}
+	}
+}
+
 func (c *controller) pairAddress(ip, mode string) (string, error) {
 	if mode == "usb" {
-		port := "tcp:" + strconv.Itoa(c.dataPort)
-		cmd := exec.Command("adb", "-d", "reverse", port, port)
-		hideConsole(cmd)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			detail := strings.TrimSpace(string(out))
-			if detail == "" {
-				detail = err.Error()
-			}
-			return "", fmt.Errorf("ADB와 USB 디버깅을 확인해 주세요. %s", detail)
+		if err := usbReverse(c.dataPort); err != nil {
+			return "", err
 		}
 		ip = "127.0.0.1"
 	} else {
@@ -451,6 +480,9 @@ func run() error {
 		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}}
 	defer server.Close()
 	go server.ServeTLS(phoneListener, "", "")
+	done := make(chan struct{})
+	defer close(done)
+	go c.keepUSB(done)
 	return runWindow(&c)
 }
 func main() {

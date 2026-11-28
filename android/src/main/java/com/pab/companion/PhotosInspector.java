@@ -3,6 +3,7 @@ package com.pab.companion;
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.Path;
 import android.net.Uri;
 import android.os.Handler;
@@ -11,13 +12,18 @@ import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.Set;
 
 public final class PhotosInspector extends AccessibilityService {
     static volatile PhotosInspector active;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private boolean continuous;
+    private volatile boolean continuous;
+    /** Videos given up on in this run (e.g. Photos is still uploading them); retried in a later run. */
+    private final Set<String> deferred = new HashSet<>();
+    private long openedAt, progressAt;
+    private static final long OPEN_TIMEOUT_MS = 25_000, IDLE_TIMEOUT_MS = 60_000;
     private int accountSteps;
     private long accountActionAt;
     static boolean ready() { return active!=null; }
@@ -33,6 +39,22 @@ public final class PhotosInspector extends AccessibilityService {
     private final Runnable followUp = new Runnable() {
         @Override public void run() {
             if (!continuous) return;
+            TransferService service=TransferService.running;
+            if (service==null) { pauseInspection(); return; }
+            long now=SystemClock.elapsedRealtime();
+            if (!opened.isEmpty() && now-openedAt>OPEN_TIMEOUT_MS) {
+                // This video's details never showed a verified original backup; try the others first.
+                deferred.add(opened);
+                opened="";
+                lastTarget="";
+                scrolledDetails=false;
+            }
+            if (now-progressAt>IDLE_TIMEOUT_MS
+                    || opened.isEmpty() && service.readyToInspect() && !service.waitingForAccount()
+                    && service.nextUnverified(deferred)==null) {
+                finishFlow();
+                return;
+            }
             Screen screen=readScreen();
             if (!screen.visible.isEmpty()) {
                 inspectWindow(screen);
@@ -51,7 +73,30 @@ public final class PhotosInspector extends AccessibilityService {
     @Override protected void onServiceConnected() {
         active = this;
         TransferService transfer=TransferService.running;
-        if(transfer!=null)transfer.accessibilityChanged();
+        if (transfer!=null) transfer.accessibilityChanged();
+        else resumeTransfer();
+    }
+
+    /** After a reboot (or the service being re-enabled) reconnect to the PC unless the user disconnected. */
+    private void resumeTransfer() {
+        SharedPreferences prefs=getSharedPreferences("job",MODE_PRIVATE);
+        if (prefs.getString("pair","").isEmpty() || prefs.getBoolean("stopped",false)) return;
+        try { startForegroundService(new Intent(this,TransferService.class)); }
+        catch (RuntimeException ignored) { /* the app's screen starts it later */ }
+    }
+
+    boolean inFlow() { return continuous; }
+
+    /** Start a check run on its own, from the Photos home screen. */
+    void autoStart() {
+        main.post(()->{
+            if (continuous || !TransferService.unlocked(this)) return;
+            Intent home=getPackageManager().getLaunchIntentForPackage(TransferService.PHOTOS);
+            if (home==null) return;
+            beginFlow();
+            try { startActivity(home.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_CLEAR_TASK)); }
+            catch (RuntimeException error) { pauseInspection(); }
+        });
     }
     @Override public boolean onUnbind(Intent intent) {
         if (active == this) active = null;
@@ -108,15 +153,17 @@ public final class PhotosInspector extends AccessibilityService {
             recentDetails=diagnostic+(excerpts.isEmpty()?"":"\n"+excerpts);
         }
 
+        if (account) progressAt=SystemClock.elapsedRealtime();
         if (result.verified() && transfer.verify(result.name)) {
             transfer.inspectionHint("");
             if (continuous) {
                 opened="";
                 scrolledDetails=false;
                 lastTarget="";
+                progressAt=SystemClock.elapsedRealtime();
                 // The next video replaces this viewer (openNext clears the Photos task), so nothing keeps playing;
                 // after the last one, close the viewer and come back to AutoPixel.
-                if (transfer.nextUnverified()==null) finishFlow();
+                if (transfer.nextUnverified(deferred)==null) finishFlow();
                 else main.postDelayed(this::openNext,350);
             }
         } else if (PhotosEvidence.backupDisabled(screen.visible)) {
@@ -208,6 +255,8 @@ public final class PhotosInspector extends AccessibilityService {
         recentDetails="";
         accountSteps=0;
         accountActionAt=0;
+        deferred.clear();
+        progressAt=SystemClock.elapsedRealtime();
         main.removeCallbacks(followUp);
         main.postDelayed(followUp,750);
     }
@@ -233,6 +282,7 @@ public final class PhotosInspector extends AccessibilityService {
         if (claimed) {
             accountSteps++;
             accountActionAt=SystemClock.elapsedRealtime();
+            progressAt=accountActionAt;
         }
     }
 
@@ -298,11 +348,13 @@ public final class PhotosInspector extends AccessibilityService {
     private boolean openNext() {
         TransferService transfer = TransferService.running;
         if (!continuous || transfer == null || !transfer.readyToInspect() || !TransferService.unlocked(this)) return false;
-        Uri uri = transfer.nextUri();
-        String name = transfer.nextName();
+        TransferService.Clip clip = transfer.nextUnverified(deferred);
+        Uri uri = transfer.uriFor(clip);
+        String name = clip == null ? "" : clip.name;
         if (uri == null || name.isEmpty() || name.equals(opened)) return false;
         opened = name;
         scrolledDetails=false;
+        openedAt = progressAt = SystemClock.elapsedRealtime();
         try {
             Intent view = new Intent(Intent.ACTION_VIEW).setDataAndType(uri,"video/*")
                     .setPackage(TransferService.PHOTOS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_CLEAR_TASK

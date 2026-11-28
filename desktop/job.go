@@ -96,7 +96,8 @@ var videoExt = map[string]bool{
 }
 
 func newState() state {
-	return state{Settings: settings{BatchGB: 50, ReserveGB: 10, Interval: 15, Transport: "wifi"}}
+	// Defaults suit a dedicated upload phone: little space kept back, copies removed once verified.
+	return state{Settings: settings{BatchGB: 50, ReserveGB: 3, Interval: 15, AutoClean: true, Transport: "wifi"}}
 }
 func loadState(path string) (state, error) {
 	s := newState()

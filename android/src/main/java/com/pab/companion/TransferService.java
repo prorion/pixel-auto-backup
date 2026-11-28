@@ -20,7 +20,6 @@ public final class TransferService extends Service {
     static final String PHOTOS = "com.google.android.apps.photos";
     static final String DIRECTORY = "DCIM/Camera/";
     static final String LEGACY_DIRECTORY = "Movies/PixelAutoBackup/";
-    static final String ACTION_PHOTOS = "com.pab.companion.OPEN_PHOTOS";
     private static final Uri VIDEOS = MediaStore.Video.Media.getContentUri("external_primary");
     private static final String COL_NAME = MediaStore.MediaColumns.DISPLAY_NAME;
     private static final String COL_PATH = MediaStore.MediaColumns.RELATIVE_PATH;
@@ -43,7 +42,9 @@ public final class TransferService extends Service {
     private volatile long lastConnected;
     private boolean syncRetry;
     private volatile JSONObject totals = new JSONObject();
-    private volatile String prompt = "";
+    private long autoInspectAt;
+    private int autoInspectSeen;
+    private static final long AUTO_RETRY_MS = TimeUnit.MINUTES.toMillis(3);
     private volatile String inspectionHint = "";
     private String notificationText = "";
     private long last;
@@ -85,7 +86,6 @@ public final class TransferService extends Service {
         prefs = getSharedPreferences("job", MODE_PRIVATE);
         NotificationManager manager = getSystemService(NotificationManager.class);
         manager.createNotificationChannel(new NotificationChannel("transfer", "백업 진행", NotificationManager.IMPORTANCE_LOW));
-        manager.createNotificationChannel(new NotificationChannel("photos", "구글 포토 백업 안내", NotificationManager.IMPORTANCE_HIGH));
         running = this;
         syncThread.scheduleWithFixedDelay(this::checkIn, 1, 1, TimeUnit.SECONDS);
     }
@@ -109,7 +109,6 @@ public final class TransferService extends Service {
                 lastConnected = 0;
                 totals = new JSONObject();
                 pcRunning = false;
-                prompt = "";
             }
             link = next;
             changed.set(true);
@@ -123,7 +122,6 @@ public final class TransferService extends Service {
     @Override public void onDestroy() {
         if (running == this) running = null;
         link = null;
-        getSystemService(NotificationManager.class).cancel(126);
         syncThread.shutdownNow();
         ioThread.shutdownNow();
         super.onDestroy();
@@ -152,26 +150,6 @@ public final class TransferService extends Service {
         }
     }
     void accessibilityChanged() { changed.set(true); }
-
-    private void requestPhotos(Link active, String id) {
-        if (id.isEmpty() || id.equals(prefs.getString(active.namespace + ".lastPrompt",""))) return;
-        if (!prefs.edit().putString(active.namespace + ".lastPrompt",id).commit()) return;
-        prompt = id;
-        Intent open = new Intent(this,MainActivity.class).setAction(ACTION_PHOTOS)
-                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        PendingIntent pending = PendingIntent.getActivity(this,126,open,PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        getSystemService(NotificationManager.class).notify(126,new Notification.Builder(this,"photos")
-                .setContentTitle("오토픽셀 · 구글 포토 열기")
-                .setContentText("PC에서 전송을 시작했어요. 탭하면 백업 확인을 시작해요.")
-                .setSmallIcon(android.R.drawable.stat_sys_upload).setContentIntent(pending).setAutoCancel(true).build());
-    }
-
-    String consumePrompt() {
-        String value = prompt;
-        prompt = "";
-        if (!value.isEmpty()) getSystemService(NotificationManager.class).cancel(126);
-        return value;
-    }
 
     private String storagePath(Work w, Clip c) {
         String fallback = uri(w,c) == null ? DIRECTORY : LEGACY_DIRECTORY;
@@ -324,19 +302,40 @@ public final class TransferService extends Service {
         if (!value.matches("content://media/external_primary/video/media/[0-9]+")) return null;
         return Uri.parse(value);
     }
-    Clip nextUnverified() {
+    Clip nextUnverified() { return nextUnverified(Collections.emptySet()); }
+    /** The first copied but unverified clip whose name is not in {@code skip}. */
+    Clip nextUnverified(Set<String> skip) {
         Work w = work;
-        if (w != null) for (Clip c : w.clips) if (stage(w,c) == 1) return c;
+        if (w != null) for (Clip c : w.clips) if (stage(w,c) == 1 && !skip.contains(c.name)) return c;
         return null;
     }
-    Uri nextUri() {
+    Uri uriFor(Clip c) {
         Work w = work;
-        Clip c = nextUnverified();
         return w == null || c == null ? null : uri(w,c);
     }
-    String nextName() {
-        Clip c = nextUnverified();
-        return c == null ? "" : c.name;
+
+    /**
+     * Opens Google Photos by itself when there is something to check: copied clips that are not verified
+     * yet, or a batch waiting for cleanup that needs the backup account confirmed again. New copies are
+     * checked at once; otherwise it retries every few minutes (Photos may still be uploading).
+     */
+    private void maybeInspect(Work w) {
+        PhotosInspector inspector = PhotosInspector.active;
+        if (inspector == null || inspector.inFlow() || !unlocked(this)) return;
+        int pending = 0;
+        boolean cleanupWaiting = false;
+        for (Clip c : w.clips) {
+            int state = stage(w,c);
+            if (state == 1) pending++;
+            if (w.cleanup && state == 2) cleanupWaiting = true;
+        }
+        if (pending < autoInspectSeen) autoInspectSeen = pending;
+        if (pending == 0 && !(cleanupWaiting && !accountOK(w))) return;
+        long now = SystemClock.elapsedRealtime();
+        if (pending <= autoInspectSeen && autoInspectAt != 0 && now - autoInspectAt < AUTO_RETRY_MS) return;
+        autoInspectSeen = pending;
+        autoInspectAt = now;
+        inspector.autoStart();
     }
     boolean acceptsName(String name) {
         Work w = work;
@@ -400,7 +399,6 @@ public final class TransferService extends Service {
             pcRunning=response.optBoolean("running");
             JSONObject view=response.optJSONObject("progress");
             if (view!=null) totals=view;
-            if (pcRunning && PhotosInspector.ready()) requestPhotos(activeLink,response.optString("startId"));
             if (response.isNull("active")) {
                 work = null;
                 if (!busy.get()) {
@@ -421,6 +419,7 @@ public final class TransferService extends Service {
             work = next;
             lastWork=next;
             if (!PhotosInspector.ready()) return;
+            maybeInspect(next);
             if (!busy.compareAndSet(false,true)) return;
             ioThread.execute(() -> process(activeLink,next));
         } catch (Exception error) {
@@ -450,6 +449,8 @@ public final class TransferService extends Service {
             boolean allVerified = true;
             for (Clip c : w.clips) {
                 if (activeLink != link || !PhotosInspector.ready() || Thread.currentThread().isInterrupted()) return;
+                // The copy can vanish before it is verified (e.g. Photos "Free up space"); fetch it again.
+                if (stage(w,c) == 1 && copyGone(uri(w,c))) forgetCopy(w,c);
                 if (stage(w,c) < 1) {
                     if (!pcRunning) {
                         setMessage("PC에서 전송 시작을 기다리는 중");
@@ -469,6 +470,22 @@ public final class TransferService extends Service {
         } finally {
             busy.set(false);
         }
+    }
+    /** True when MediaStore no longer has this app's copy at all. Errors count as "still there". */
+    private boolean copyGone(Uri target) {
+        if (target == null) return false;
+        try (Cursor cursor = getContentResolver().query(MediaStore.setIncludePending(target),
+                new String[]{COL_NAME},null,null,null)) {
+            return cursor != null && !cursor.moveToFirst();
+        } catch (RuntimeException error) {
+            return false;
+        }
+    }
+    private void forgetCopy(Work w, Clip c) throws IOException {
+        if (!prefs.edit().remove(w.key(c)+".uri").remove(w.key(c)+".path").putInt(w.key(c)+".stage",0).commit()) {
+            throw new IOException("파일 진행 기록을 저장할 수 없습니다.");
+        }
+        changed.set(true);
     }
     private boolean sameOwnedItem(Work w, Clip c, Uri target, boolean allowPending) {
         if (target == null || !target.equals(uri(w,c))) return false;
@@ -586,6 +603,11 @@ public final class TransferService extends Service {
     private void remove(Work w, Clip c) throws IOException {
         Uri target=uri(w,c);
         if (target==null) throw new IOException("정리할 픽셀 파일 ID가 없습니다.");
+        if (copyGone(target)) {
+            // Already verified and already removed from the phone (e.g. by Photos "Free up space").
+            stage(w,c,3);
+            return;
+        }
         boolean wasAuthorized=prefs.getBoolean(w.key(c)+".deleteAuthorized",false);
         if (sameOwnedItem(w,c,target,false)) {
             if (!prefs.edit().putBoolean(w.key(c)+".deleteAuthorized",true).commit())
