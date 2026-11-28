@@ -113,7 +113,11 @@ public final class PhotosInspector extends AccessibilityService {
             if (continuous) {
                 opened="";
                 scrolledDetails=false;
-                main.postDelayed(this::openNext,350);
+                lastTarget="";
+                // The next video replaces this viewer (openNext clears the Photos task), so nothing keeps playing;
+                // after the last one, close the viewer and come back to AutoPixel.
+                if (transfer.nextUnverified()==null) finishFlow();
+                else main.postDelayed(this::openNext,350);
             }
         } else if (PhotosEvidence.backupDisabled(screen.visible)) {
             transfer.inspectionHint("구글 포토의 기본 백업을 켜 주세요.");
@@ -301,7 +305,8 @@ public final class PhotosInspector extends AccessibilityService {
         scrolledDetails=false;
         try {
             Intent view = new Intent(Intent.ACTION_VIEW).setDataAndType(uri,"video/*")
-                    .setPackage(TransferService.PHOTOS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    .setPackage(TransferService.PHOTOS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_CLEAR_TASK
+                            |Intent.FLAG_GRANT_READ_URI_PERMISSION);
             startActivity(view);
             main.postDelayed(() -> revealDetails(name,0),900);
             return true;
@@ -344,6 +349,24 @@ public final class PhotosInspector extends AccessibilityService {
                     null,null);
         }
         main.postDelayed(()->revealDetails(name,navigationStep+1),1500);
+    }
+
+    /**
+     * All videos are checked: reset Photos to its home screen (this closes the video viewer at once, so
+     * nothing keeps playing) and bring AutoPixel back to the front.
+     */
+    private void finishFlow() {
+        pauseInspection();
+        Intent app=new Intent(this,MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_CLEAR_TOP|Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        Intent home=getPackageManager().getLaunchIntentForPackage(TransferService.PHOTOS);
+        try {
+            // Photos is reset behind AutoPixel; only the last intent comes to the front.
+            if (home!=null) startActivities(new Intent[]{home.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_CLEAR_TASK),app});
+            else startActivity(app);
+        } catch (RuntimeException ignored) {
+            // Leaving the user in Photos is harmless; the result is already saved.
+        }
     }
 
     private boolean viewerOpen() {
