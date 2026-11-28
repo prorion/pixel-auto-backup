@@ -200,7 +200,9 @@ public final class MainActivity extends Activity {
             total.setText(String.format(Locale.KOREA," / %,d개",s.total));
             bar.set(s.total==0?0f:(float)s.verified/s.total);
             transfer.setText(s.batchCount>0?String.format(Locale.KOREA,"PC → 픽셀 전송 %,d / %,d개 · %.2f / %.2f GB",
-                    s.copied,s.batchCount,s.copiedBytes/1e9,s.batchBytes/1e9):"진행 중인 전송 묶음 없음");
+                    s.copied,s.batchCount,s.copiedBytes/1e9,s.batchBytes/1e9)
+                    :s.cleaned>0?String.format(Locale.KOREA,"폰 복사본 삭제 확인 %,d / %,d개",s.cleaned,s.total)
+                    :"진행 중인 전송 묶음 없음");
             note.setText(friendly(service.status()));
             checked.setText(service.lastChecked());
             int kept=0;

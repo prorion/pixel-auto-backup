@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRestartAndResumeRange(t *testing.T) {
@@ -66,6 +67,33 @@ func TestDefaultsForDedicatedPhone(t *testing.T) {
 	s.apply(report{Batch: 1, Files: map[string]int{"a": verified}})
 	if s.Active == nil || !s.Active.Cleanup {
 		t.Fatal("verified batch was not released for cleanup automatically")
+	}
+}
+
+func TestPhoneConfirmedDeletion(t *testing.T) {
+	s := newState()
+	s.Settings.ReserveGB = 0
+	s.Files = []*video{{ID: "a", Size: 200}, {ID: "b", Size: 300}}
+	s.reserve(1000)
+	s.apply(report{Batch: 1, Files: map[string]int{"a": verified, "b": verified}})
+	if !s.Active.Cleanup {
+		t.Fatal("auto cleanup not released")
+	}
+	confirmed := time.Now().Unix() - 5
+	s.apply(report{Batch: 1, Files: map[string]int{"a": cleaned, "b": verified}, Deleted: map[string]int64{"a": confirmed}})
+	p := s.progress(report{})
+	want := max(confirmed, s.Files[0].VerifiedAt)
+	if s.Files[0].DeletedAt != want || p.CleanedCount != 1 || p.LastCleaned != want || s.Active == nil {
+		t.Fatalf("first deletion: %+v %+v", s.Files[0], p)
+	}
+	future := time.Now().Unix() + 3600
+	s.apply(report{Batch: 1, Files: map[string]int{"a": cleaned, "b": cleaned}, Deleted: map[string]int64{"a": confirmed, "b": future}})
+	p = s.progress(report{})
+	if s.Active != nil || p.CleanedCount != 2 || p.VerifiedCount != 2 {
+		t.Fatalf("batch not closed after both deletions: %+v", p)
+	}
+	if s.Files[1].DeletedAt <= 0 || s.Files[1].DeletedAt >= future {
+		t.Fatalf("implausible phone time was trusted: %d", s.Files[1].DeletedAt)
 	}
 }
 

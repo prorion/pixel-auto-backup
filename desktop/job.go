@@ -35,6 +35,7 @@ type video struct {
 	SHA        string `json:"sha,omitempty"`
 	Stage      int    `json:"stage"`
 	VerifiedAt int64  `json:"verifiedAt,omitempty"`
+	DeletedAt  int64  `json:"deletedAt,omitempty"` // when the phone confirmed its copy was gone
 }
 
 const (
@@ -60,22 +61,25 @@ type state struct {
 	Sequence int      `json:"sequence"`
 }
 type report struct {
-	Version    int            `json:"version"`
-	Accessible bool           `json:"accessible"`
-	Batch      int            `json:"batch"`
-	Files      map[string]int `json:"files"`
-	Current    string         `json:"current"`
-	Bytes      int64          `json:"bytes"`
-	Free       int64          `json:"free"`
-	Locked     bool           `json:"locked"`
-	Charging   bool           `json:"charging"`
-	Message    string         `json:"message"`
+	Version    int              `json:"version"`
+	Accessible bool             `json:"accessible"`
+	Batch      int              `json:"batch"`
+	Files      map[string]int   `json:"files"`
+	Deleted    map[string]int64 `json:"deleted"` // unix seconds the phone confirmed each copy gone
+	Current    string           `json:"current"`
+	Bytes      int64            `json:"bytes"`
+	Free       int64            `json:"free"`
+	Locked     bool             `json:"locked"`
+	Charging   bool             `json:"charging"`
+	Message    string           `json:"message"`
 }
 type progress struct {
 	TotalCount    int    `json:"totalCount"`
 	TotalBytes    int64  `json:"totalBytes"`
 	VerifiedCount int    `json:"verifiedCount"`
 	VerifiedBytes int64  `json:"verifiedBytes"`
+	CleanedCount  int    `json:"cleanedCount"`
+	LastCleaned   int64  `json:"lastCleaned"`
 	BatchCount    int    `json:"batchCount"`
 	BatchBytes    int64  `json:"batchBytes"`
 	BatchCopied   int    `json:"batchCopied"`
@@ -258,8 +262,16 @@ func (s *state) apply(r report) bool {
 			continue
 		}
 		v.Stage = next
+		now := time.Now().Unix()
 		if next == verified {
-			v.VerifiedAt = time.Now().Unix()
+			v.VerifiedAt = now
+		}
+		if next == cleaned {
+			// The phone reports a cleanup only after checking its copy is gone; keep its time when sane.
+			v.DeletedAt = now
+			if at := r.Deleted[v.ID]; at > 0 && at <= now+300 && at >= v.VerifiedAt-600 { // allow phone/PC clock skew
+				v.DeletedAt = max(at, v.VerifiedAt) // keep verification before deletion despite skew
+			}
 		}
 		changed = true
 	}
@@ -283,6 +295,10 @@ func (s *state) progress(r report) progress {
 			p.VerifiedCount++
 			p.VerifiedBytes += v.Size
 			p.LastVerified = max(p.LastVerified, v.VerifiedAt)
+		}
+		if v.Stage == cleaned {
+			p.CleanedCount++
+			p.LastCleaned = max(p.LastCleaned, v.DeletedAt)
 		}
 	}
 	if s.Active == nil {

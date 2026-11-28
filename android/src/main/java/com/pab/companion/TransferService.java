@@ -202,7 +202,7 @@ public final class TransferService extends Service {
     }
 
     static final class Summary {
-        int copied, batchCount, verified, total;
+        int copied, batchCount, verified, total, cleaned;
         long copiedBytes, batchBytes;
     }
 
@@ -216,6 +216,7 @@ public final class TransferService extends Service {
         s.batchBytes=view.optLong("batchBytes");
         s.batchCount=view.optInt("batchCount");
         s.copied=view.optInt("batchCopied");
+        s.cleaned=view.optInt("cleanedCount");
         Work w=work;
         if (w!=null && w.batch==view.optInt("batchNumber")) {
             int localCopied=0, localVerified=0;
@@ -366,13 +367,16 @@ public final class TransferService extends Service {
     private JSONObject makeReport(Work w) throws JSONException {
         JSONObject report = new JSONObject();
         JSONObject receipts = new JSONObject();
+        JSONObject deleted = new JSONObject();
         if (w != null) for (Clip c : w.clips) {
             int stage = stage(w,c);
             if (stage > 0) receipts.put(c.id,stage);
+            long at = prefs.getLong(w.key(c)+".deletedAt",0);
+            if (stage == 3 && at > 0) deleted.put(c.id,at/1000);
         }
         Intent battery = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
         return report.put("version",3).put("accessible",PhotosInspector.ready())
-                .put("batch",w==null?0:w.batch).put("files",receipts)
+                .put("batch",w==null?0:w.batch).put("files",receipts).put("deleted",deleted)
                 .put("current",current).put("bytes",bytes).put("free",free())
                 .put("locked",!unlocked(this)).put("charging",battery != null
                         && battery.getIntExtra(BatteryManager.EXTRA_PLUGGED,0) != 0)
@@ -603,22 +607,35 @@ public final class TransferService extends Service {
     private void remove(Work w, Clip c) throws IOException {
         Uri target=uri(w,c);
         if (target==null) throw new IOException("정리할 픽셀 파일 ID가 없습니다.");
-        if (copyGone(target)) {
-            // Already verified and already removed from the phone (e.g. by Photos "Free up space").
-            stage(w,c,3);
-            return;
-        }
-        boolean wasAuthorized=prefs.getBoolean(w.key(c)+".deleteAuthorized",false);
-        if (sameOwnedItem(w,c,target,false)) {
+        if (!copyGone(target)) {
+            if (!sameOwnedItem(w,c,target,false)) {
+                // Something else now sits under this ID or the copy was moved: never delete it.
+                throw new IOException("정리 대상의 파일명 또는 위치가 달라 보류했습니다.");
+            }
             if (!prefs.edit().putBoolean(w.key(c)+".deleteAuthorized",true).commit())
                 throw new IOException("정리 시작 상태를 저장할 수 없습니다.");
-            if (getContentResolver().delete(target,null,null)!=1) throw new IOException("기기 복사본 정리에 실패했습니다.");
-        } else {
-            if (!wasAuthorized) throw new IOException("정리 대상의 파일명 또는 위치가 달라 보류했습니다.");
-            try (Cursor exists=getContentResolver().query(target,new String[]{COL_NAME},null,null,null)) {
-                if (exists==null || exists.moveToFirst()) throw new IOException("정리 대상의 상태를 확인할 수 없습니다.");
-            }
+            getContentResolver().delete(target,null,null);
         }
-        stage(w,c,3);
+        // Report the cleanup only once the phone itself confirms the copy is gone: no row under the
+        // recorded media ID and no copy of ours with the same name in the same folder.
+        if (!copyGone(target) || ownCopyExists(w,c)) {
+            throw new IOException("픽셀 복사본 삭제를 확인하지 못했어요. 잠시 후 다시 확인합니다.");
+        }
+        if (!prefs.edit().putLong(w.key(c)+".deletedAt",System.currentTimeMillis())
+                .putInt(w.key(c)+".stage",3).commit()) {
+            throw new IOException("파일 진행 기록을 저장할 수 없습니다.");
+        }
+        changed.set(true);
+    }
+
+    /** Whether this app still owns a video with the clip's name in its folder (pending rows included). */
+    private boolean ownCopyExists(Work w, Clip c) {
+        try (Cursor rows = getContentResolver().query(MediaStore.setIncludePending(VIDEOS),
+                new String[]{MediaStore.MediaColumns._ID}, COL_NAME + "=? AND " + COL_PATH + "=?",
+                new String[]{c.name,storagePath(w,c)},null)) {
+            return rows == null || rows.moveToFirst();
+        } catch (RuntimeException error) {
+            return true;
+        }
     }
 }

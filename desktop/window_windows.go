@@ -101,6 +101,9 @@ func stateText(current windowStatus) (chip string, chipColor walk.Color, step st
 	case current.running:
 		return "준비 중", green, "다음 전송 묶음을 준비하는 중"
 	case p.TotalCount > 0 && p.VerifiedCount == p.TotalCount:
+		if p.CleanedCount == p.TotalCount {
+			return "모두 완료", green, "모든 영상의 원본 백업과 폰 복사본 삭제를 확인했어요."
+		}
 		return "모두 완료", green, "모든 영상의 원본 백업을 확인했어요."
 	case p.TotalCount == 0:
 		return "픽셀 연결됨", green, "설정에서 영상이 담긴 폴더를 선택하세요."
@@ -114,9 +117,9 @@ func runWindow(c *controller) error {
 	defer runtime.UnlockOSThread()
 	var window *walk.MainWindow
 	var chip *walk.Composite
-	var chipLabel, step, detail, transferCount, transferBytes, verifiedCount, verifiedBytes *walk.Label
+	var chipLabel, step, detail, transferCount, transferBytes, verifiedCount, verifiedBytes, cleanedCount, cleanedNote *walk.Label
 	var phoneLine, connectHint, notice *walk.Label
-	var transferBar, verifiedBar *walk.CustomWidget
+	var transferBar, verifiedBar, cleanedBar *walk.CustomWidget
 	var pairPanel *walk.Composite
 	var pairCode *walk.LineEdit
 	var toggle, approve, settingsButton, linkButton, pair, refreshIPs *walk.PushButton
@@ -149,7 +152,7 @@ func runWindow(c *controller) error {
 		return walk.RGB(mix(r), mix(g), mix(b))
 	}
 
-	var transferValue, verifyValue int
+	var transferValue, verifyValue, cleanValue int
 	makeBar := func(ref **walk.CustomWidget, value *int, color walk.Color) d.CustomWidget {
 		return d.CustomWidget{AssignTo: ref, PaintMode: d.PaintBuffered, InvalidatesOnResize: true,
 			MinSize: d.Size{Width: 140, Height: 8}, MaxSize: d.Size{Height: 8},
@@ -227,10 +230,20 @@ func runWindow(c *controller) error {
 		transferBytes.SetText(gb(p.BatchReceived) + " / " + gb(p.BatchBytes) + " · 이번 묶음")
 		verifiedCount.SetText(fmt.Sprintf("%d / %d개", p.VerifiedCount, p.TotalCount))
 		verifiedBytes.SetText(gb(p.VerifiedBytes) + " / " + gb(p.TotalBytes) + " · 전체")
+		cleanedCount.SetText(fmt.Sprintf("%d / %d개", p.CleanedCount, p.TotalCount))
+		if p.LastCleaned > 0 {
+			cleanedNote.SetText("마지막 삭제 확인 " + time.Unix(p.LastCleaned, 0).Format("01-02 15:04"))
+		} else if p.CleanedCount > 0 {
+			cleanedNote.SetText("이전 버전에서 정리됨")
+		} else {
+			cleanedNote.SetText("폰이 삭제를 확인하면 표시돼요")
+		}
 		transferValue = percent(p.BatchReceived, p.BatchBytes)
 		verifyValue = percent(p.VerifiedBytes, p.TotalBytes)
+		cleanValue = percent(int64(p.CleanedCount), int64(p.TotalCount))
 		transferBar.Invalidate()
 		verifiedBar.Invalidate()
+		cleanedBar.Invalidate()
 
 		if current.running {
 			toggle.SetText("❚❚  일시 중지")
@@ -475,7 +488,8 @@ func runWindow(c *controller) error {
 			header,
 			status,
 			row(metric("픽셀로 전송", &transferCount, &transferBytes, &transferBar, &transferValue, blue),
-				metric("구글 포토 원본 백업 확인", &verifiedCount, &verifiedBytes, &verifiedBar, &verifyValue, green)),
+				metric("구글 포토 원본 백업 확인", &verifiedCount, &verifiedBytes, &verifiedBar, &verifyValue, green),
+				metric("폰 복사본 삭제 확인", &cleanedCount, &cleanedNote, &cleanedBar, &cleanValue, navy)),
 			phone,
 			d.VSpacer{},
 			d.Label{AssignTo: &notice, Text: " ", Font: font(10, false), TextColor: navy, NoPrefix: true, EllipsisMode: d.EllipsisEnd},
