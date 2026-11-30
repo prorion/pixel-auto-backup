@@ -53,18 +53,17 @@ desktop/build-windows.sh
 (cd desktop && go test ./...)
 ```
 
-APK는 JDK 또는 Eclipse Java Compiler, Android API 29의 android.jar, Android Build-Tools 35 이상과 테스트 키 저장소를 사용한다. Build-Tools 34.0.0의 d8은 이 앱의 클래스를 변환하다 내부 오류로 멈춘다.
+APK는 JDK 또는 Eclipse Java Compiler, Android API 29의 android.jar, Android Build-Tools 35 이상을 사용한다. Build-Tools 34.0.0의 d8은 이 앱의 클래스를 변환하다 내부 오류로 멈춘다.
 
 ```sh
 ANDROID_JAR=/path/to/android-29/android.jar \
-ANDROID_BUILD_TOOLS=/path/to/build-tools/36.0.0 \
-PAB_SIGNING_KEY=/outside/repo/pab-test.jks android/build.sh
+ANDROID_BUILD_TOOLS=/path/to/build-tools/36.0.0 android/build.sh
 ```
 
 윈도우에서는 Git Bash로 실행한다. Android Studio의 SDK Manager에서 Android 10.0(API 29) 플랫폼과 Build-Tools 36을 설치한 뒤 PowerShell에서 실행할 수 있다. `zip`이 없으면 JDK의 `jar`로 APK를 만든다.
 
 ```powershell
-$env:ANDROID_JAR="$env:LOCALAPPDATA\Android\Sdk\platforms\android-29\android.jar"; $env:ANDROID_BUILD_TOOLS="$env:LOCALAPPDATA\Android\Sdk\build-tools\36.0.0"; $env:PAB_SIGNING_KEY="C:\keys\pab-test.jks"; & "C:\Program Files\Git\bin\bash.exe" android/build.sh
+$env:ANDROID_JAR="$env:LOCALAPPDATA\Android\Sdk\platforms\android-29\android.jar"; $env:ANDROID_BUILD_TOOLS="$env:LOCALAPPDATA\Android\Sdk\build-tools\36.0.0"; & "C:\Program Files\Git\bin\bash.exe" android/build.sh
 ```
 
-같은 APK를 업데이트하려면 같은 키로 서명해야 한다. Google API 키와 OAuth 클라이언트는 필요 없다.
+같은 APK를 업데이트하려면 같은 키로 서명해야 한다. 시험용 키 `keys/pab-test.jks`(별칭 `pab-test`, 비밀번호 `android`)는 빌드 스크립트가 기본으로 사용한다. git에서 제외되므로 따로 백업하고, 없으면 첫 빌드가 만든다. 다른 키는 `PAB_SIGNING_KEY`로 지정한다. Google API 키와 OAuth 클라이언트는 필요 없다.

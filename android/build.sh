@@ -4,7 +4,9 @@ set -euo pipefail
 project=$(cd "$(dirname "$0")" && pwd)
 : "${ANDROID_JAR:?Set ANDROID_JAR to Android API 29 android.jar}"
 : "${ANDROID_BUILD_TOOLS:?Set ANDROID_BUILD_TOOLS to the SDK build-tools directory}"
-: "${PAB_SIGNING_KEY:?Set PAB_SIGNING_KEY to a test keystore outside the repository}"
+# The local test key keys/pab-test.jks (alias pab-test, password android; ignored by git) signs every
+# build by default, so each new APK installs over the previous one. It is created if missing.
+PAB_SIGNING_KEY="${PAB_SIGNING_KEY:-$project/../keys/pab-test.jks}"
 export PAB_TEST_KEY_PASSWORD="${PAB_TEST_KEY_PASSWORD:-android}"
 # Git Bash on Windows: accept C:\... paths from PowerShell or cmd.
 if command -v cygpath >/dev/null 2>&1; then
