@@ -25,6 +25,7 @@ public final class TransferService extends Service {
     private static final String COL_PATH = MediaStore.MediaColumns.RELATIVE_PATH;
     private static final String COL_PENDING = MediaStore.MediaColumns.IS_PENDING;
     static volatile TransferService running;
+    private static final String ACTION_STOP = "com.pab.companion.STOP";
     private final ScheduledExecutorService syncThread = Executors.newSingleThreadScheduledExecutor();
     private final ExecutorService ioThread = Executors.newSingleThreadExecutor();
     private final AtomicBoolean busy = new AtomicBoolean();
@@ -100,11 +101,16 @@ public final class TransferService extends Service {
         syncThread.scheduleWithFixedDelay(this::checkIn, 1, 1, TimeUnit.SECONDS);
     }
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            stopFromNotification();
+            return START_NOT_STICKY;
+        }
         Intent open = new Intent(this, MainActivity.class);
         PendingIntent pending = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE);
         startForeground(125, new Notification.Builder(this, "transfer")
                 .setContentTitle("오토픽셀").setContentText("PC와 백업 상태 동기화 중")
-                .setSmallIcon(android.R.drawable.stat_sys_upload).setContentIntent(pending).build());
+                .setSmallIcon(android.R.drawable.stat_sys_upload).setContentIntent(pending)
+                .addAction(stopAction()).build());
         try {
             if (!PhotosInspector.ready()) {
                 stopSelf();
@@ -128,12 +134,27 @@ public final class TransferService extends Service {
         }
         return START_NOT_STICKY;
     }
+    /** The notification's stop button: like "연결 해제" in the app, it stays stopped (also after a reboot) until "다시 연결". */
+    private Notification.Action stopAction() {
+        Intent stop = new Intent(this, TransferService.class).setAction(ACTION_STOP);
+        PendingIntent pending = PendingIntent.getService(this, 1, stop, PendingIntent.FLAG_IMMUTABLE);
+        return new Notification.Action.Builder(null, "연결 멈추기", pending).build();
+    }
+    private void stopFromNotification() {
+        prefs.edit().putBoolean("stopped", true).apply();
+        PhotosInspector inspector = PhotosInspector.active;
+        if (inspector != null) inspector.pauseInspection();
+        stopForeground(true);
+        stopSelf();
+    }
     @Override public IBinder onBind(Intent intent) { return null; }
     @Override public void onDestroy() {
         if (running == this) running = null;
         link = null;
         syncThread.shutdownNow();
         ioThread.shutdownNow();
+        // A check-in that was already running may have just re-posted the progress notification.
+        getSystemService(NotificationManager.class).cancel(125);
         super.onDestroy();
     }
     private static String safeMessage(Exception error) {
@@ -264,7 +285,7 @@ public final class TransferService extends Service {
                 .setContentTitle("오토픽셀 · "+connectionText())
                 .setContentText(value.replace("\n"," · ")).setStyle(new Notification.BigTextStyle().bigText(value+"\n"+note))
                 .setSmallIcon(android.R.drawable.stat_sys_upload).setContentIntent(target)
-                .setOnlyAlertOnce(true).setOngoing(true).build());
+                .addAction(stopAction()).setOnlyAlertOnce(true).setOngoing(true).build());
     }
 
     String verificationDiagnostic() {
