@@ -37,6 +37,9 @@ type controller struct {
 	pin       string
 	dataPort  int
 	pair      pairing
+	tokenPath string
+	hashWake  chan struct{}
+	hashErr   map[string]string
 }
 
 func randomKey() string {
@@ -94,9 +97,14 @@ func body(w http.ResponseWriter, r *http.Request, data any) bool {
 	}
 	return true
 }
-func auth(key string, next http.Handler) http.Handler {
+
+// auth reads the token on every request because unpairing replaces it.
+func (c *controller) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+key)) != 1 {
+		c.mu.Lock()
+		key := c.key
+		c.mu.Unlock()
+		if key == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+key)) != 1 {
 			http.Error(w, "연결 인증이 필요합니다.", 401)
 			return
 		}
@@ -206,6 +214,36 @@ func (c *controller) approve(number int) error {
 		return errors.New("이 묶음의 백업 확인이 아직 끝나지 않았습니다.")
 	}
 	c.s.Active.Cleanup = true
+	return c.save()
+}
+
+// unpair forgets the paired phone so another (or a reset) phone can be paired. The old token stops
+// working at once. The active batch is dropped: copies on the old phone cannot be checked or cleaned
+// from here, so copied files go back to the queue and verified files stay verified.
+func (c *controller) unpair() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.s.Running {
+		return errors.New("전송을 일시 중지한 뒤 연결을 해제해 주세요.")
+	}
+	if c.s.Device == "" {
+		return errors.New("연결된 픽셀이 없습니다.")
+	}
+	key := randomKey()
+	if c.tokenPath != "" {
+		if err := writePrivate(c.tokenPath, []byte(key)); err != nil {
+			return err
+		}
+	}
+	c.key = key
+	for _, v := range c.s.activeFiles() {
+		if v.Stage == copied {
+			v.Stage = queued
+		}
+	}
+	c.s.Active = nil
+	c.s.Device = ""
+	c.report, c.last, c.pair = report{}, time.Time{}, pairing{}
 	return c.save()
 }
 
@@ -338,15 +376,12 @@ func (c *controller) phone() http.Handler {
 		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if c.s.Device != "" && c.s.Device != device {
+		// Only pairing binds a phone; a token alone never claims an unpaired profile.
+		if c.s.Device == "" || c.s.Device != device {
 			http.Error(w, "다른 픽셀과 연결된 작업입니다.", 409)
 			return
 		}
 		changed := false
-		if c.s.Device == "" {
-			c.s.Device = device
-			changed = true
-		}
 		c.report, c.last = p, time.Now()
 		c.report.Free = max(p.Free, 0)
 		if c.s.apply(p) {
@@ -367,7 +402,10 @@ func (c *controller) phone() http.Handler {
 				return
 			}
 		}
-		writeJSON(w, map[string]any{"active": c.s.Active, "videos": c.s.activeFiles(), "interval": c.s.Settings.Interval,
+		if c.s.Running && c.s.Active != nil {
+			c.wakeHasher()
+		}
+		writeJSON(w, map[string]any{"job": c.s.Job, "active": c.s.Active, "videos": c.s.activeFiles(), "interval": c.s.Settings.Interval,
 			"reserve": c.s.Settings.ReserveGB * GB, "account": c.s.Settings.Account, "message": reason,
 			"version": 3, "running": c.s.Running, "startId": c.s.StartID, "progress": view})
 	})
@@ -397,6 +435,19 @@ func (c *controller) phone() http.Handler {
 		}
 		v := *found
 		root, startID := c.s.Settings.Root, c.s.StartID
+		if v.SHA == "" {
+			// Never hash inside the request: the phone would time out on a large file.
+			message := c.takeHashError(v.ID)
+			c.mu.Unlock()
+			c.wakeHasher()
+			if message != "" {
+				http.Error(w, message, 409)
+				return
+			}
+			w.Header().Set("Retry-After", "10")
+			http.Error(w, "PC에서 원본 확인값을 계산하는 중입니다.", http.StatusServiceUnavailable)
+			return
+		}
 		c.mu.Unlock()
 		f, err := source(root, &v)
 		if err != nil {
@@ -404,25 +455,6 @@ func (c *controller) phone() http.Handler {
 			return
 		}
 		defer f.Close()
-		if v.SHA == "" {
-			v.SHA, err = hashFile(f)
-			if err != nil {
-				http.Error(w, err.Error(), 500)
-				return
-			}
-			c.mu.Lock()
-			for _, item := range c.s.activeFiles() {
-				if item.ID == v.ID {
-					item.SHA = v.SHA
-				}
-			}
-			err = c.save()
-			c.mu.Unlock()
-			if err != nil {
-				http.Error(w, err.Error(), 500)
-				return
-			}
-		}
 		w.Header().Set("X-File-SHA256", v.SHA)
 		w.Header().Set("Content-Type", "application/octet-stream")
 		http.ServeContent(w, r, v.Name, time.Unix(0, v.ModTime), videoReader{file: f, c: c, startID: startID})
@@ -430,7 +462,7 @@ func (c *controller) phone() http.Handler {
 	outer := http.NewServeMux()
 	outer.HandleFunc("POST /v1/pair/start", c.beginPair)
 	outer.HandleFunc("POST /v1/pair", c.completePair)
-	outer.Handle("/", auth(c.key, mux))
+	outer.Handle("/", c.auth(mux))
 	return outer
 }
 func token(dir string) (string, error) {
@@ -441,7 +473,27 @@ func token(dir string) (string, error) {
 		return "", err
 	}
 	k := randomKey()
-	return k, os.WriteFile(path, []byte(k), 0600)
+	return k, writePrivate(path, []byte(k))
+}
+
+// writePrivate replaces a small owner-only file atomically.
+func writePrivate(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".pab-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if _, err = f.Write(data); err != nil {
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 func run() error {
 	dir, err := os.UserConfigDir()
@@ -475,7 +527,12 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	c := controller{s: s, statePath: path, key: k, pin: pin, dataPort: *dataPort}
+	// Persist the job ID right away: the phone files its records under it.
+	if err := store(path, s); err != nil {
+		return err
+	}
+	c := controller{s: s, statePath: path, key: k, pin: pin, dataPort: *dataPort,
+		tokenPath: filepath.Join(*data, "pair.token"), hashWake: make(chan struct{}, 1)}
 	server := http.Server{Handler: c.phone(), ReadHeaderTimeout: 10 * time.Second,
 		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}}
 	defer server.Close()
@@ -483,6 +540,13 @@ func run() error {
 	done := make(chan struct{})
 	defer close(done)
 	go c.keepUSB(done)
+	go c.hashLoop(done)
+	c.wakeHasher()
+	// Lets a Wi-Fi phone find this PC again after its address changes; optional.
+	if finder, err := net.ListenPacket("udp4", ":"+strconv.Itoa(*dataPort)); err == nil {
+		defer finder.Close()
+		go answerDiscovery(finder, pin, *dataPort)
+	}
 	return runWindow(&c)
 }
 func main() {

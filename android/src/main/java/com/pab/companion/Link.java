@@ -8,8 +8,18 @@ import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InterfaceAddress;
+import java.net.NetworkInterface;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.net.Proxy;
+import java.util.ArrayList;
+import java.util.Enumeration;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -21,6 +31,7 @@ final class Link {
     private final String token;
     private final String id;
     private final SSLContext tls;
+    private final String pin;
     final String namespace;
 
     Link(String code, String id) throws Exception {
@@ -33,7 +44,7 @@ final class Link {
                 StandardCharsets.UTF_8));
         endpoint = new URL(config.getString("url"));
         token = config.getString("token");
-        final String pin = config.getString("pin");
+        pin = config.getString("pin");
         if (!endpoint.getProtocol().equals("https") || !endpoint.getHost().matches("[0-9.]+")
                 || endpoint.getPort() < 1 || endpoint.getUserInfo() != null || !endpoint.getFile().isEmpty()
                 || endpoint.getRef() != null || !pin.matches("[a-f0-9]{64}") || !token.matches("[A-Za-z0-9_-]{43}")) {
@@ -41,6 +52,75 @@ final class Link {
         }
         namespace = pin.substring(0, 20);
         tls = tls(pin, null);
+    }
+
+    String host() { return endpoint.getHost(); }
+    int port() { return endpoint.getPort(); }
+    /** USB pairs through the adb reverse forward on the phone's own loopback address. */
+    boolean usb() { return endpoint.getHost().equals("127.0.0.1"); }
+
+    /** The stored pairing for the same PC (same certificate and token) at a new address. */
+    String code(String host) throws Exception {
+        URL moved = new URL("https", host, endpoint.getPort(), "");
+        JSONObject trusted = new JSONObject().put("url", moved.toString()).put("pin", pin).put("token", token);
+        return "PAB1." + Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(trusted.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    /**
+     * Asks the local network where the PC with this certificate is now. Only the PC answers, and the
+     * answer is just a hint: every later request still requires the pinned certificate.
+     */
+    static String discover(String namespace, int port) {
+        StringBuilder text = new StringBuilder("AUTOPIXEL-FIND 1 ").append(namespace);
+        while (text.length() < 64) text.append(' ');
+        byte[] request = text.toString().getBytes(StandardCharsets.US_ASCII);
+        String expected = "AUTOPIXEL-HERE 1 " + namespace + " " + port;
+        try (DatagramSocket socket = new DatagramSocket()) {
+            socket.setBroadcast(true);
+            socket.setSoTimeout(1500);
+            for (InetAddress target : broadcastTargets()) {
+                try { socket.send(new DatagramPacket(request, request.length, target, port)); }
+                catch (IOException ignored) { /* try the other interfaces */ }
+            }
+            long until = System.currentTimeMillis() + 3000;
+            byte[] buffer = new byte[256];
+            while (System.currentTimeMillis() < until) {
+                DatagramPacket answer = new DatagramPacket(buffer, buffer.length);
+                try { socket.receive(answer); } catch (SocketTimeoutException timeout) { break; }
+                String reply = new String(answer.getData(), 0, answer.getLength(), StandardCharsets.US_ASCII);
+                if (reply.equals(expected) && answer.getAddress() instanceof Inet4Address) {
+                    return answer.getAddress().getHostAddress();
+                }
+            }
+        } catch (IOException ignored) {
+            // No network: the next attempt asks again.
+        }
+        return null;
+    }
+
+    private static List<InetAddress> broadcastTargets() throws IOException {
+        List<InetAddress> targets = new ArrayList<>();
+        Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+        while (interfaces != null && interfaces.hasMoreElements()) {
+            NetworkInterface network = interfaces.nextElement();
+            if (!network.isUp() || network.isLoopback()) continue;
+            for (InterfaceAddress address : network.getInterfaceAddresses()) {
+                if (address.getBroadcast() != null && !targets.contains(address.getBroadcast())) targets.add(address.getBroadcast());
+            }
+        }
+        targets.add(InetAddress.getByName("255.255.255.255"));
+        return targets;
+    }
+
+    /** The PC's short explanation sent with an error status, if any. */
+    static String errorText(HttpsURLConnection conn) {
+        try (InputStream in = conn.getErrorStream()) {
+            if (in == null) return "";
+            return new String(read(in, 4096), StandardCharsets.UTF_8).trim();
+        } catch (IOException error) {
+            return "";
+        }
     }
 
     static SSLContext tls(String pin, AtomicReference<String> captured) throws Exception {
@@ -101,6 +181,8 @@ final class Link {
             try (java.io.OutputStream out = conn.getOutputStream()) { out.write(data); }
             int status = conn.getResponseCode();
             if (status == 426) throw new IOException("윈도우와 픽셀 앱을 같은 버전으로 업데이트해 주세요.");
+            if (status == 401) throw new IOException("PC에서 연결이 해제되었습니다 · 새 연결 코드로 다시 연결해 주세요.");
+            if (status == 409) throw new IOException("PC가 이 픽셀과 연결되어 있지 않습니다 · 다시 연결해 주세요.");
             if (status != 200) throw new IOException("윈도우 응답 " + status);
             try (InputStream in = conn.getInputStream()) {
                 return new JSONObject(new String(read(in, 4 << 20), StandardCharsets.UTF_8));

@@ -66,7 +66,7 @@ public final class TransferService extends Service {
         final int batch;
         final boolean cleanup;
         final long reserve;
-        final String account, namespace;
+        final String account, namespace, scope;
         final List<Clip> clips = new ArrayList<>();
         Work(JSONObject response, Link link) throws JSONException {
             JSONObject active = response.getJSONObject("active");
@@ -75,11 +75,21 @@ public final class TransferService extends Service {
             reserve = Math.max(0, response.getLong("reserve"));
             account = response.getString("account");
             namespace = link.namespace;
+            String job = response.optString("job", "");
+            if (!job.matches("[a-f0-9]{0,32}")) throw new JSONException("작업 정보 오류");
+            // Records are filed per PC job, so a job file reset on the PC never reuses this phone's old records.
+            scope = job.isEmpty() ? namespace : namespace + "-" + job;
             JSONArray files = response.getJSONArray("videos");
             for (int i = 0; i < files.length(); i++) clips.add(new Clip(files.getJSONObject(i)));
         }
-        String key(Clip clip) { return namespace + "-" + batch + "-" + clip.id; }
+        String key(Clip clip) { return scope + "-" + batch + "-" + clip.id; }
+        /** The record key used before PC job IDs (0.3.2 and earlier). */
+        String legacyKey(Clip clip) { return namespace + "-" + batch + "-" + clip.id; }
+        boolean sameBatch(Work other) { return other != null && other.batch == batch && other.scope.equals(scope); }
     }
+    private static final String[] RECORD_SUFFIXES = {".stage", ".uri", ".path", ".deletedAt", ".deleteAuthorized"};
+    private int failures;
+    private long lastDiscovery;
 
     @Override public void onCreate() {
         super.onCreate();
@@ -399,6 +409,7 @@ public final class TransferService extends Service {
             interval = Math.max(5, Math.min(120,response.optInt("interval",15)));
             network = "";
             syncRetry=false;
+            failures=0;
             lastConnected=SystemClock.elapsedRealtime();
             pcRunning=response.optBoolean("running");
             JSONObject view=response.optJSONObject("progress");
@@ -415,10 +426,12 @@ public final class TransferService extends Service {
                 return;
             }
             Work next = new Work(response,activeLink);
-            if (previous==null || previous.batch!=next.batch) {
+            if (!next.sameBatch(previous)) {
                 inspectionHint="";
                 current="";
                 bytes=0;
+                // Runs on the I/O thread ahead of any transfer, so records are in place before they are used.
+                ioThread.execute(() -> tidyRecords(next));
             }
             work = next;
             lastWork=next;
@@ -429,8 +442,73 @@ public final class TransferService extends Service {
         } catch (Exception error) {
             network = "PC 통신 대기 · " + safeMessage(error);
             syncRetry=true;
+            failures++;
+            relocate(activeLink);
         } finally {
             updateNotification();
+        }
+    }
+
+    /** A Wi-Fi PC that stopped answering may have been given a new address: look for it on the network. */
+    private void relocate(Link active) {
+        long now = SystemClock.elapsedRealtime();
+        if (active.usb() || failures < 3 || (lastDiscovery != 0 && now - lastDiscovery < 30_000)) return;
+        lastDiscovery = now;
+        String host = Link.discover(active.namespace, active.port());
+        if (host == null || host.equals(active.host())) return;
+        try {
+            String code = active.code(host);
+            Link moved = new Link(code, Pairing.device(prefs));
+            String shown = active.port() == 47626 ? host : host + ":" + active.port();
+            if (!prefs.edit().putString("pair", code).putString("wifiAddress", shown).commit()) return;
+            if (link == active) {
+                link = moved;
+                network = "PC 새 주소 " + shown + " · 다시 연결 중";
+                changed.set(true);
+            }
+        } catch (Exception error) {
+            network = "PC 주소 변경 확인 실패 · " + safeMessage(error);
+        }
+    }
+
+    /**
+     * Moves this batch's records from the key format before PC job IDs, then drops the records of every
+     * other batch from this PC. The PC only hands out a new batch once the last one is cleaned, so only
+     * the current batch's records are ever needed; without this the preferences file grows with every
+     * video and is rewritten whole on each commit.
+     */
+    private void tidyRecords(Work w) {
+        try {
+            Map<String, ?> all = prefs.getAll();
+            SharedPreferences.Editor editor = prefs.edit();
+            Set<String> keep = new HashSet<>();
+            boolean edited = false;
+            for (Clip c : w.clips) {
+                String key = w.key(c), legacy = w.legacyKey(c);
+                keep.add(key);
+                if (key.equals(legacy) || all.containsKey(key + ".stage") || all.containsKey(key + ".uri")) continue;
+                for (String suffix : RECORD_SUFFIXES) {
+                    Object value = all.get(legacy + suffix);
+                    if (value instanceof Integer) editor.putInt(key + suffix, (Integer) value);
+                    else if (value instanceof Long) editor.putLong(key + suffix, (Long) value);
+                    else if (value instanceof String) editor.putString(key + suffix, (String) value);
+                    else if (value instanceof Boolean) editor.putBoolean(key + suffix, (Boolean) value);
+                    else continue;
+                    edited = true;
+                }
+            }
+            String prefix = w.namespace + "-";
+            for (String name : all.keySet()) {
+                int dot = name.lastIndexOf('.');
+                if (name.startsWith(prefix) && dot > 0 && !keep.contains(name.substring(0, dot))) {
+                    editor.remove(name);
+                    edited = true;
+                }
+            }
+            if (edited && !editor.commit()) setMessage("파일 진행 기록을 정리할 수 없습니다.");
+            if (edited) changed.set(true);
+        } catch (RuntimeException error) {
+            setMessage(safeMessage(error));
         }
     }
     private void process(Link activeLink, Work w) {
@@ -491,6 +569,12 @@ public final class TransferService extends Service {
         }
         changed.set(true);
     }
+    /** Removes this app's visible copy of a clip that turned out incomplete or different, so it is fetched again. */
+    private void discardPublished(Work w, Clip c, Uri target) throws IOException {
+        if (sameOwnedItem(w,c,target,false)) getContentResolver().delete(target,null,null);
+        if (!copyGone(target)) throw new IOException("기기 복사본을 정리하지 못했습니다.");
+        forgetCopy(w,c);
+    }
     private boolean sameOwnedItem(Work w, Clip c, Uri target, boolean allowPending) {
         if (target == null || !target.equals(uri(w,c))) return false;
         try (Cursor cursor = getContentResolver().query(MediaStore.setIncludePending(target),
@@ -506,14 +590,22 @@ public final class TransferService extends Service {
             return target;
         }
         String path=storagePath(w,c);
-        // Only this scoped-storage app’s own rows are visible without a media read permission.
+        // Only this scoped-storage app’s own rows are visible without a media read permission, and the
+        // name carries the clip ID, so a row found here is this app's earlier copy of this same clip
+        // (for example from a batch dropped when the PC unpaired). Reuse it when it is complete, since
+        // the hash check in copy() decides; otherwise remove it and start over.
         try (Cursor existing = getContentResolver().query(MediaStore.setIncludePending(VIDEOS),
-                new String[]{MediaStore.MediaColumns._ID,COL_PENDING},
+                new String[]{MediaStore.MediaColumns._ID,COL_PENDING,MediaStore.MediaColumns.SIZE},
                 COL_NAME + "=? AND " + COL_PATH + "=?",new String[]{c.name,path},null)) {
             if (existing != null && existing.moveToFirst()) {
-                if (existing.getInt(1) != 1) throw new IOException("같은 이름의 기기 파일이 있어 전송을 보류했습니다.");
-                target = ContentUris.withAppendedId(VIDEOS,existing.getLong(0));
+                Uri found = ContentUris.withAppendedId(VIDEOS,existing.getLong(0));
+                boolean pending = existing.getInt(1) == 1;
+                long size = existing.getLong(2);
                 if (existing.moveToNext()) throw new IOException("같은 이름의 기기 파일이 여러 개입니다.");
+                if (pending || size == c.size) target = found;
+                else if (getContentResolver().delete(found,null,null) != 1) {
+                    throw new IOException("같은 이름의 기기 파일이 있어 전송을 보류했습니다.");
+                }
             }
         }
         if (target == null) {
@@ -535,6 +627,8 @@ public final class TransferService extends Service {
     }
     private void copy(Link activeLink, Work w, Clip c) throws Exception {
         Uri target = prepare(w,c);
+        // A reused copy that is already visible in the camera folder is only ever checked, never written.
+        boolean published = sameOwnedItem(w,c,target,false);
         current = c.id;
         String hash;
         ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(target,"rw");
@@ -542,6 +636,11 @@ public final class TransferService extends Service {
         try (FileOutputStream output = new ParcelFileDescriptor.AutoCloseOutputStream(pfd)) {
             FileChannel channel = output.getChannel();
             long offset = channel.size();
+            if (published && offset != c.size) {
+                output.close();
+                discardPublished(w,c,target);
+                throw new IOException("기기 복사본이 원본과 달라 다시 받습니다.");
+            }
             if (offset > c.size) { channel.truncate(0); offset=0; }
             if (c.size - offset > free()-w.reserve) throw new IOException("픽셀 공간 부족 · 설정 또는 저장공간 확인");
             bytes=offset;
@@ -551,6 +650,8 @@ public final class TransferService extends Service {
                 if (offset==c.size) connection.setRequestMethod("HEAD");
                 else if (offset>0) connection.setRequestProperty("Range","bytes="+offset+"-");
                 int status=connection.getResponseCode();
+                if (status==503) throw new IOException("PC에서 원본 확인값 계산 중 · 잠시 후 이어서 받습니다.");
+                if (status==409) throw new IOException("PC 원본 확인 실패 · "+Link.errorText(connection));
                 hash=connection.getHeaderField("X-File-SHA256");
                 if (hash==null || !hash.matches("[a-f0-9]{64}")) throw new IOException("원본을 읽을 수 없습니다 · PC 응답 "+status);
                 if (offset<c.size) {
@@ -589,6 +690,11 @@ public final class TransferService extends Service {
             }
         }
         if (length!=c.size || !hash.equals(Link.hex(digest.digest()))) {
+            if (published) {
+                // Never leave a wrong copy where Photos backs it up.
+                discardPublished(w,c,target);
+                throw new IOException("해시 불일치 · 기기 복사본을 지우고 다시 받습니다.");
+            }
             try (ParcelFileDescriptor file=getContentResolver().openFileDescriptor(target,"rwt")) {
                 if (file==null) throw new IOException("해시 불일치 · 손상된 전송을 초기화할 수 없습니다.");
             }

@@ -122,7 +122,7 @@ func runWindow(c *controller) error {
 	var transferBar, verifiedBar, cleanedBar *walk.CustomWidget
 	var pairPanel *walk.Composite
 	var pairCode *walk.LineEdit
-	var toggle, approve, settingsButton, linkButton, pair, refreshIPs *walk.PushButton
+	var toggle, approve, settingsButton, linkButton, pair, refreshIPs, unpairButton *walk.PushButton
 	var mode, addr *walk.ComboBox
 	var addressLabel *walk.Label
 	var busy, pairOpen bool
@@ -271,6 +271,8 @@ func runWindow(c *controller) error {
 		}
 		open := pairOpen || (!current.paired && current.last.IsZero())
 		pairPanel.SetVisible(open)
+		unpairButton.SetVisible(current.paired)
+		unpairButton.SetEnabled(!busy && !current.running)
 		if open {
 			linkButton.SetText("닫기")
 		} else {
@@ -432,6 +434,22 @@ func runWindow(c *controller) error {
 		})
 	}
 
+	unpairPhone := func() {
+		question := "이 PC와 픽셀의 연결을 해제할까요?\r\n\r\n" +
+			"픽셀이 가진 연결 정보는 더 이상 쓸 수 없고, 다시 연결하려면 새 연결 코드가 필요해요. " +
+			"진행 중인 묶음은 취소돼요. 복사만 된 영상은 다시 보내고, 백업이 확인된 영상은 확인된 상태로 남아요. " +
+			"이전 픽셀에 남은 이번 묶음 복사본은 자동으로 정리되지 않아요."
+		if walk.MsgBox(window, "픽셀 연결 해제", question, walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) != walk.DlgCmdYes {
+			return
+		}
+		action(c.unpair, func() {
+			pairOpen = true
+			pairCode.SetText("")
+			codeUntil = time.Time{}
+			setNote("픽셀 연결을 해제했어요. 새 연결 코드로 다시 연결할 수 있어요.")
+		})
+	}
+
 	header := d.Composite{Layout: d.HBox{MarginsZero: true, Spacing: 12}, Children: []d.Widget{
 		d.ImageView{Image: logo, Mode: d.ImageViewModeZoom, MinSize: d.Size{Width: 40, Height: 40}, MaxSize: d.Size{Width: 40, Height: 40}},
 		label(appTitle, 20, true, ink),
@@ -476,7 +494,8 @@ func runWindow(c *controller) error {
 				d.HSpacer{}),
 			row(button(&pair, "새 연결 코드", pairPhone),
 				d.LineEdit{AssignTo: &pairCode, ReadOnly: true, CueBanner: "ABC-123", Font: d.Font{Family: "Consolas", PointSize: 16, Bold: true}, MinSize: d.Size{Width: 160, Height: 34}, MaxSize: d.Size{Width: 200}},
-				d.HSpacer{}),
+				d.HSpacer{},
+				button(&unpairButton, "연결 해제", unpairPhone)),
 			d.Label{AssignTo: &connectHint, Text: " ", Font: font(10, false), TextColor: muted, NoPrefix: true, EllipsisMode: d.EllipsisEnd},
 		}},
 	)

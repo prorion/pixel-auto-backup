@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -51,6 +52,7 @@ type batch struct {
 	Cleanup bool     `json:"cleanup"`
 }
 type state struct {
+	Job      string   `json:"job"` // random per job file, so a reset job never reuses the phone's old records
 	Running  bool     `json:"running"`
 	StartID  string   `json:"startId"`
 	Settings settings `json:"settings"`
@@ -101,8 +103,17 @@ var videoExt = map[string]bool{
 
 func newState() state {
 	// Defaults suit a dedicated upload phone: little space kept back, copies removed once verified.
-	return state{Settings: settings{BatchGB: 50, ReserveGB: 3, Interval: 15, AutoClean: true, Transport: "wifi"}}
+	return state{Job: newJobID(), Settings: settings{BatchGB: 50, ReserveGB: 3, Interval: 15, AutoClean: true, Transport: "wifi"}}
 }
+func newJobID() string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
+}
+
+// loadState keeps the fresh job ID from newState when an older file has none.
 func loadState(path string) (state, error) {
 	s := newState()
 	data, err := os.ReadFile(path)

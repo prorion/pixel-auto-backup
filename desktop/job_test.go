@@ -46,10 +46,16 @@ func TestRestartAndResumeRange(t *testing.T) {
 	r.Header.Set("Range", "bytes=5-")
 	w := httptest.NewRecorder()
 	c.phone().ServeHTTP(w, r)
+	if w.Code != 503 || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("request waited for hashing: %v", w.Code)
+	}
+	for c.hashNext() {
+	}
+	w = httptest.NewRecorder()
+	c.phone().ServeHTTP(w, r.Clone(r.Context()))
 	if w.Code != 206 || w.Body.String() != original[5:] || w.Header().Get("X-File-SHA256") == "" {
 		t.Fatalf("resumed download: %v %v", w.Code, w.Body.String())
 	}
-	c.phone().ServeHTTP(httptest.NewRecorder(), r.Clone(r.Context()))
 	restored, err = loadState(path)
 	if err != nil || restored.Files[0].SHA != w.Header().Get("X-File-SHA256") {
 		t.Fatal("hash did not persist")

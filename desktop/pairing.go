@@ -25,7 +25,8 @@ type pairing struct {
 	code     string
 	until    time.Time
 	attempts int
-	session  *pairSession
+	// Every attempt keeps its own session, so a stray attempt cannot cancel the phone's exchange.
+	sessions map[string]*pairSession
 }
 
 type pairSession struct {
@@ -113,7 +114,10 @@ func (c *controller) beginPair(w http.ResponseWriter, r *http.Request) {
 	base.Mul(base, a).Mod(base, srpN)
 	shared := new(big.Int).Exp(base, b, srpN)
 	session := &pairSession{id: randomKey(), device: request.Device, key: srpHash(srpPad(shared))}
-	c.pair.session = session
+	if c.pair.sessions == nil {
+		c.pair.sessions = map[string]*pairSession{}
+	}
+	c.pair.sessions[session.id] = session
 	writeJSON(w, map[string]string{"id": session.id, "salt": hex.EncodeToString(salt), "b": hex.EncodeToString(srpPad(public))})
 }
 
@@ -129,12 +133,12 @@ func (c *controller) completePair(w http.ResponseWriter, r *http.Request) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	session := c.pair.session
-	if session == nil || session.id != request.ID || session.device != request.Device || !time.Now().Before(c.pair.until) {
+	session := c.pair.sessions[request.ID]
+	if session == nil || session.device != request.Device || !time.Now().Before(c.pair.until) {
 		http.Error(w, "PC에서 새 연결 코드를 만들어 주세요.", 410)
 		return
 	}
-	c.pair.session = nil
+	delete(c.pair.sessions, request.ID)
 	if !hmac.Equal(proof, pairProof(session.key, "phone", c.pin, session.id, session.device, "")) {
 		http.Error(w, "연결 코드가 일치하지 않습니다.", 401)
 		return
