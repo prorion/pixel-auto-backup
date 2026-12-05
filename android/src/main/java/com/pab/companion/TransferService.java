@@ -28,6 +28,8 @@ public final class TransferService extends Service {
     private static final String ACTION_STOP = "com.pab.companion.STOP";
     private final ScheduledExecutorService syncThread = Executors.newSingleThreadScheduledExecutor();
     private final ExecutorService ioThread = Executors.newSingleThreadExecutor();
+    /** Batch verification queries MediaStore for every clip; keep it off the main and transfer threads. */
+    private final ExecutorService checkThread = Executors.newSingleThreadExecutor();
     private final AtomicBoolean busy = new AtomicBoolean();
     private final AtomicBoolean changed = new AtomicBoolean(true);
     private volatile Link link;
@@ -44,7 +46,6 @@ public final class TransferService extends Service {
     private boolean syncRetry;
     private volatile JSONObject totals = new JSONObject();
     private long autoInspectAt;
-    private int autoInspectSeen;
     private static final long AUTO_RETRY_MS = TimeUnit.MINUTES.toMillis(3);
     private volatile String inspectionHint = "";
     private String notificationText = "";
@@ -88,7 +89,7 @@ public final class TransferService extends Service {
         String legacyKey(Clip clip) { return namespace + "-" + batch + "-" + clip.id; }
         boolean sameBatch(Work other) { return other != null && other.batch == batch && other.scope.equals(scope); }
     }
-    private static final String[] RECORD_SUFFIXES = {".stage", ".uri", ".path", ".deletedAt", ".deleteAuthorized"};
+    private static final String[] RECORD_SUFFIXES = {".stage", ".uri", ".path", ".publishedAt", ".deletedAt", ".deleteAuthorized"};
     private int failures;
     private long lastDiscovery;
 
@@ -153,6 +154,7 @@ public final class TransferService extends Service {
         link = null;
         syncThread.shutdownNow();
         ioThread.shutdownNow();
+        checkThread.shutdownNow();
         // A check-in that was already running may have just re-posted the progress notification.
         getSystemService(NotificationManager.class).cancel(125);
         super.onDestroy();
@@ -277,8 +279,10 @@ public final class TransferService extends Service {
         if (running!=this) return;
         String value=counts();
         String note=currentNote();
-        if (value.equals(notificationText)) return;
-        notificationText=value;
+        // Repost when the title or status line changes too, or a stale error stays on screen.
+        String shown=connectionText()+"\n"+value+"\n"+note;
+        if (shown.equals(notificationText)) return;
+        notificationText=shown;
         Intent open=new Intent(this,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent target=PendingIntent.getActivity(this,0,open,PendingIntent.FLAG_IMMUTABLE);
         getSystemService(NotificationManager.class).notify(125,new Notification.Builder(this,"transfer")
@@ -313,7 +317,8 @@ public final class TransferService extends Service {
             boolean first = !accountOK(w);
             confirmedAccount = w.account;
             accountUntil = SystemClock.elapsedRealtime() + TimeUnit.MINUTES.toMillis(30);
-            if (first) setMessage("구글 포토 백업 계정 확인 · 영상별 원본 확인 중");
+            if (first) setMessage("구글 포토 백업 계정 확인");
+            if (first) verifyFromLibrary();
         }
     }
     void clearAccountProof() {
@@ -323,6 +328,7 @@ public final class TransferService extends Service {
     private int stage(Work w, Clip c) { return prefs.getInt(w.key(c) + ".stage", 0); }
     private void stage(Work w, Clip c, int value) throws IOException {
         SharedPreferences.Editor editor=prefs.edit().putInt(w.key(c) + ".stage", value);
+        if (value==1) editor.putLong(w.key(c) + ".publishedAt",System.currentTimeMillis());
         if (value==2) editor.putLong(w.namespace+".lastVerified",System.currentTimeMillis());
         if (!editor.commit()) {
             throw new IOException("파일 진행 기록을 저장할 수 없습니다.");
@@ -346,10 +352,87 @@ public final class TransferService extends Service {
         return w == null || c == null ? null : uri(w,c);
     }
 
+    /*
+     * Batch verification from Photos' own status. Photos shows "백업 중" while it uploads and "백업 완료"
+     * once everything on the phone is backed up. When it shows "백업 완료" well after the last copy of the
+     * batch was published (so Photos has seen every copy), the batch's camera-folder copies count as
+     * backed up to the expected account (checked on the backup settings screen). No video is opened.
+     * Only copies in the legacy folder, which Photos may not back up by default, are checked one by one.
+     */
+    private static final long LIBRARY_SETTLE_MS = TimeUnit.MINUTES.toMillis(2);
+    /** Wall-clock time Photos last showed its whole backup as complete, or 0. */
+    private volatile long libraryCompleteAt;
+
+    private long lastPublished(Work w) {
+        long last = 0;
+        for (Clip c : w.clips) if (stage(w,c) >= 1) last = Math.max(last, prefs.getLong(w.key(c) + ".publishedAt", 0));
+        return last;
+    }
+    private boolean libraryCovers(Work w) {
+        return libraryCompleteAt > lastPublished(w) + LIBRARY_SETTLE_MS;
+    }
+    private boolean copying(Work w) {
+        for (Clip c : w.clips) if (stage(w,c) == 0) return true;
+        return false;
+    }
+
+    /** Copies are waiting for Photos to report "백업 완료". */
+    boolean waitingForLibrary() {
+        Work w = work;
+        if (w == null || libraryCovers(w)) return false;
+        for (Clip c : w.clips) if (stage(w,c) == 1 && DIRECTORY.equals(storagePath(w,c))) return true;
+        return false;
+    }
+
+    /** Photos showed its whole backup as complete (home screen or account menu). */
+    void libraryComplete() {
+        libraryCompleteAt = System.currentTimeMillis();
+        verifyFromLibrary();
+    }
+
+    /** Marks the batch's camera-folder copies verified once Photos' "백업 완료" covers them. */
+    private void verifyFromLibrary() {
+        Work w = work;
+        if (w == null || !accountOK(w) || copying(w) || !libraryCovers(w)) return;
+        try {
+            checkThread.execute(() -> {
+                if (w != work || !accountOK(w)) return;
+                SharedPreferences.Editor editor = prefs.edit();
+                int count = 0;
+                for (Clip c : w.clips) {
+                    if (stage(w,c) != 1 || !DIRECTORY.equals(storagePath(w,c)) || !sameOwnedItem(w,c,uri(w,c),false)) continue;
+                    editor.putInt(w.key(c) + ".stage", 2);
+                    count++;
+                }
+                if (count == 0) return;
+                editor.putLong(w.namespace + ".lastVerified", System.currentTimeMillis());
+                if (!editor.commit()) {
+                    setMessage("파일 진행 기록을 저장할 수 없습니다.");
+                    return;
+                }
+                inspectionHint("");
+                setMessage("구글 포토 백업 완료 확인 · " + count + "개");
+                changed.set(true);
+            });
+        } catch (RejectedExecutionException stopped) {
+            // The service is shutting down; the next start checks again.
+        }
+    }
+
+    /** The next video to open in Photos: only copies in the legacy folder are checked one by one. */
+    Clip nextToOpen(Set<String> skip) {
+        Work w = work;
+        if (w == null) return null;
+        for (Clip c : w.clips) {
+            if (stage(w,c) == 1 && !skip.contains(c.name) && !DIRECTORY.equals(storagePath(w,c))) return c;
+        }
+        return null;
+    }
+
     /**
      * Opens Google Photos by itself when there is something to check: copied clips that are not verified
-     * yet, or a batch waiting for cleanup that needs the backup account confirmed again. New copies are
-     * checked at once; otherwise it retries every few minutes (Photos may still be uploading).
+     * yet, or a batch waiting for cleanup that needs the backup account confirmed again. It waits until the
+     * whole batch is copied, then looks every few minutes until Photos reports "백업 완료".
      */
     private void maybeInspect(Work w) {
         PhotosInspector inspector = PhotosInspector.active;
@@ -361,19 +444,23 @@ public final class TransferService extends Service {
             if (state == 1) pending++;
             if (w.cleanup && state == 2) cleanupWaiting = true;
         }
-        if (pending < autoInspectSeen) autoInspectSeen = pending;
         if (pending == 0 && !(cleanupWaiting && !accountOK(w))) return;
+        // Photos is still being handed copies: look at its status once the whole batch is on the phone.
+        if (pending > 0 && copying(w)) return;
         long now = SystemClock.elapsedRealtime();
-        if (pending <= autoInspectSeen && autoInspectAt != 0 && now - autoInspectAt < AUTO_RETRY_MS) return;
-        autoInspectSeen = pending;
+        if (autoInspectAt != 0 && now - autoInspectAt < AUTO_RETRY_MS) return;
         autoInspectAt = now;
         inspector.autoStart();
     }
-    boolean acceptsName(String name) {
+    /**
+     * Names of the copied clips still waiting for verification, as Photos shows them. Built once per screen
+     * read: matching each label against every clip of a large batch kept the main thread busy.
+     */
+    Set<String> unverifiedNames() {
         Work w = work;
-        if (w == null) return false;
-        for (Clip c : w.clips) if (stage(w,c)==1 && PhotosEvidence.clean(c.name).equals(name)) return true;
-        return false;
+        Set<String> names = new HashSet<>();
+        if (w != null) for (Clip c : w.clips) if (stage(w,c)==1) names.add(PhotosEvidence.clean(c.name));
+        return names;
     }
     boolean verify(String name) {
         Work w = work;
@@ -387,6 +474,7 @@ public final class TransferService extends Service {
                 }
                 stage(w,c,2);
                 setMessage("원본 백업 확인 · " + c.name);
+                verifyFromLibrary();
                 return true;
             } catch (Exception error) {
                 setMessage(safeMessage(error));
@@ -567,7 +655,7 @@ public final class TransferService extends Service {
             if (allVerified) setMessage("묶음 백업 확인 완료 · 정리 대기");
             else if (!unlocked(this)) setMessage("화면 잠금 · 잠금 해제 후 백업 확인");
             else if (!accountOK(w)) setMessage("구글 포토 열기 · 백업 계정 확인 대기");
-            else setMessage("수신 완료 · 구글 포토에서 영상별 원본 백업 확인 중");
+            else setMessage("수신 완료 · 구글 포토 백업 완료 대기");
         } catch (Exception error) {
             setMessage(safeMessage(error));
         } finally {

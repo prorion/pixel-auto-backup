@@ -49,17 +49,18 @@ public final class PhotosInspector extends AccessibilityService {
                 lastTarget="";
                 scrolledDetails=false;
             }
+            Screen screen=readScreen();
+            if (!screen.visible.isEmpty()) inspectWindow(screen);
             if (now-progressAt>IDLE_TIMEOUT_MS
-                    || opened.isEmpty() && service.readyToInspect() && !service.waitingForAccount()
-                    && service.nextUnverified(deferred)==null) {
+                    || statusRead && opened.isEmpty() && service.readyToInspect() && !service.waitingForAccount()
+                    && service.nextToOpen(deferred)==null) {
                 finishFlow();
                 return;
             }
-            Screen screen=readScreen();
             if (!screen.visible.isEmpty()) {
-                inspectWindow(screen);
                 TransferService transfer=TransferService.running;
                 if (transfer!=null && transfer.waitingForAccount()) advanceAccount(screen.visible);
+                else if (!statusRead) openStatus();
                 else if (lastTarget.isEmpty()) openNext();
                 else if (!scrolledDetails && TransferService.unlocked(PhotosInspector.this)
                         && (!screen.details.isEmpty() || PhotosEvidence.details(screen.visible))) {
@@ -117,12 +118,29 @@ public final class PhotosInspector extends AccessibilityService {
         return recentDetails.isEmpty()?diagnostic:diagnostic+"\n\n최근 영상 세부정보\n"+recentDetails;
     }
 
+    /**
+     * A playing video makes Photos send content-change events many times a second. Reading the screen for
+     * each one kept the main thread busy, so the next video opened only half a minute later while the last
+     * one kept playing. Events now schedule at most one screen read per EVENT_GAP_MS.
+     */
+    private static final long EVENT_GAP_MS = 500;
+    private boolean eventQueued;
+    private long lastEventRead;
+    private final Runnable eventRead = () -> {
+        eventQueued=false;
+        lastEventRead=SystemClock.elapsedRealtime();
+        TransferService transfer=TransferService.running;
+        if (transfer==null || transfer.expectedAccount().isEmpty() || !TransferService.unlocked(this)) return;
+        inspectWindow(readScreen());
+    };
+
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {
         TransferService transfer=TransferService.running;
         if (transfer==null || transfer.expectedAccount().isEmpty() || !TransferService.unlocked(this)
                 || event==null || event.getPackageName()==null
-                || !TransferService.PHOTOS.contentEquals(event.getPackageName())) return;
-        inspectWindow(readScreen());
+                || !TransferService.PHOTOS.contentEquals(event.getPackageName()) || eventQueued) return;
+        eventQueued=true;
+        main.postDelayed(eventRead,Math.max(0,EVENT_GAP_MS-(SystemClock.elapsedRealtime()-lastEventRead)));
     }
     private void inspectWindow(Screen screen) {
         TransferService transfer=TransferService.running;
@@ -132,11 +150,18 @@ public final class PhotosInspector extends AccessibilityService {
         boolean otherAccount=PhotosEvidence.otherAccount(screen.visible,expected);
         if (account) transfer.confirmAccount(expected);
         else if (otherAccount) transfer.clearAccountProof();
+        if (PhotosEvidence.libraryComplete(screen.visible)) {
+            statusRead=true;
+            transfer.libraryComplete();
+        } else if (PhotosEvidence.libraryBusy(screen.visible)) {
+            statusRead=true;
+        }
 
-        PhotosEvidence.Item result=PhotosEvidence.inspect(screen.visible,transfer::acceptsName);
+        Set<String> waiting=transfer.unverifiedNames();
+        PhotosEvidence.Item result=PhotosEvidence.inspect(screen.visible,waiting::contains);
         Set<String> observed=screen.visible;
         if (!screen.details.isEmpty() && !result.conflicts && !result.verified()) {
-            PhotosEvidence.Item attached=PhotosEvidence.inspect(screen.details,transfer::acceptsName);
+            PhotosEvidence.Item attached=PhotosEvidence.inspect(screen.details,waiting::contains);
             if (!attached.name.isEmpty() && (result.name.isEmpty() || result.name.equals(attached.name))) {
                 result=attached;
                 observed=screen.details;
@@ -163,7 +188,7 @@ public final class PhotosInspector extends AccessibilityService {
                 progressAt=SystemClock.elapsedRealtime();
                 // The next video replaces this viewer (openNext clears the Photos task), so nothing keeps playing;
                 // after the last one, close the viewer and come back to AutoPixel.
-                if (transfer.nextUnverified(deferred)==null) finishFlow();
+                if (transfer.nextToOpen(deferred)==null) finishFlow();
                 else main.postDelayed(this::openNext,350);
             }
         } else if (PhotosEvidence.backupDisabled(screen.visible)) {
@@ -171,7 +196,8 @@ public final class PhotosInspector extends AccessibilityService {
         } else if (otherAccount) {
             transfer.inspectionHint("구글 포토의 백업 계정을 PC 설정과 맞춰 주세요.");
         } else if (transfer.nextUnverified()!=null) {
-            if (!transfer.readyToInspect()) transfer.inspectionHint("구글 포토의 설정 → 백업에서 계정을 확인해 주세요.");
+            if (transfer.waitingForLibrary()) transfer.inspectionHint("구글 포토 백업 중 · 백업 완료 표시 후 묶음 확인");
+            else if (!transfer.readyToInspect()) transfer.inspectionHint("구글 포토의 설정 → 백업에서 계정을 확인해 주세요.");
             else if (result.name.isEmpty()) transfer.inspectionHint("포토에서 대상 영상을 열고 위로 쓸어올려 주세요.");
             else if (result.conflicts) transfer.inspectionHint("이 영상의 백업 또는 원본 화질 표시를 확인해 주세요.");
             else if (!result.backedUp) transfer.inspectionHint("파일 확인 · 구글 포토의 영상별 백업 표시 대기");
@@ -256,9 +282,28 @@ public final class PhotosInspector extends AccessibilityService {
         accountSteps=0;
         accountActionAt=0;
         deferred.clear();
+        statusRead=false;
+        statusMenuAt=0;
         progressAt=SystemClock.elapsedRealtime();
         main.removeCallbacks(followUp);
         main.postDelayed(followUp,750);
+    }
+
+    /** Whether this run has read Photos' whole-backup status ("백업 완료" or still backing up). */
+    private boolean statusRead;
+    private long statusMenuAt;
+
+    /**
+     * The home screen shows the backup status at the top; when it does not, the account menu's Backup card
+     * does. Opens that menu (at most every few seconds) so the status can be read.
+     */
+    private void openStatus() {
+        long now=SystemClock.elapsedRealtime();
+        if (now-statusMenuAt<5000 || !TransferService.unlocked(this)) return;
+        if (clickWhere((node,text,desc)->PhotosEvidence.accountMenuButton(node.getViewIdResourceName(),desc))) {
+            statusMenuAt=now;
+            progressAt=now;
+        }
     }
 
     private void advanceAccount(Set<String> labels) {
@@ -344,11 +389,12 @@ public final class PhotosInspector extends AccessibilityService {
     void pauseInspection() {
         continuous = false;
         main.removeCallbacksAndMessages(null);
+        eventQueued = false; // its queued read was just removed with the other callbacks
     }
     private boolean openNext() {
         TransferService transfer = TransferService.running;
         if (!continuous || transfer == null || !transfer.readyToInspect() || !TransferService.unlocked(this)) return false;
-        TransferService.Clip clip = transfer.nextUnverified(deferred);
+        TransferService.Clip clip = transfer.nextToOpen(deferred);
         Uri uri = transfer.uriFor(clip);
         String name = clip == null ? "" : clip.name;
         if (uri == null || name.isEmpty() || name.equals(opened)) return false;

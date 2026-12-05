@@ -62,6 +62,32 @@ public final class PhotosEvidenceTest {
         require(!PhotosEvidence.hasAccount(otherOverview,account) && PhotosEvidence.otherAccount(otherOverview,account),
                 "Photos 8.2 backup overview with another account");
 
+        // Whole-backup status (Pixel 1 · Photos 8.2.1 home screen and account menu, observed on the device).
+        java.util.List<String> home=Arrays.asList("2026. 11. 30. 오후 1:20에 촬영한 동영상","백업 완료","만든 항목, 새 콘텐츠",
+                "업데이트","홍길동 "+account+" 계정으로 로그인함\n계정 및 설정.","포토","컬렉션","만들기","검색");
+        require(PhotosEvidence.libraryComplete(home), "Photos home backup complete");
+        require(PhotosEvidence.libraryComplete(Arrays.asList("Google 계정 관리","15GB 중 0% 사용","백업","백업 완료","포토 설정")),
+                "account menu backup complete");
+        require(!PhotosEvidence.libraryComplete(Arrays.asList("백업 중","3개 남음","포토")), "backing up");
+        require(!PhotosEvidence.libraryComplete(Arrays.asList("백업 완료","1개 항목 업로드 중")), "complete label with an upload");
+        require(!PhotosEvidence.libraryComplete(Arrays.asList("백업","Wi-Fi 대기 중")), "waiting for Wi-Fi");
+        require(!PhotosEvidence.libraryComplete(Arrays.asList("Backing up 3 items","Backup complete")), "English backing up");
+        require(PhotosEvidence.libraryComplete(Arrays.asList("Backup complete","Photos")), "English backup complete");
+        require(!PhotosEvidence.libraryComplete(pixel1Details), "a video's own details are not the whole backup");
+        require(PhotosEvidence.libraryBusy(Arrays.asList("백업 중","3개 남음")) && PhotosEvidence.libraryBusy(Arrays.asList("Wi-Fi 대기 중"))
+                && PhotosEvidence.libraryBusy(Arrays.asList("Backing up 3 items")), "busy backup status");
+        require(!PhotosEvidence.libraryBusy(home) && !PhotosEvidence.libraryBusy(pixel1Details), "idle screens are not busy");
+
+        // Pixel 1 · Photos 8.2.1 backup settings opened from the account menu: no "백업 계정" heading.
+        java.util.List<String> pixel1Backup=Arrays.asList("백업 사용 중","어느 기기에서든 사진을 검색, 정리, 수정, 공유할 수 있습니다.",
+                "홍길동",account,"0 MB 사용됨","총 15 GB","이 Pixel 기기에서는 사진과 동영상을 무료로 무제한 백업할 수 있습니다. 자세히 알아보기",
+                "스토리지 관리","백업 옵션","기본 백업","카메라 롤의 모든 사진 및 동영상","뒤로 이동","백업 설정");
+        require(PhotosEvidence.hasAccount(pixel1Backup,account), "Pixel 1 Photos 8.2 backup settings account");
+        java.util.List<String> otherBackup=new java.util.ArrayList<>(pixel1Backup);
+        otherBackup.set(otherBackup.indexOf(account),"other@example.org");
+        require(!PhotosEvidence.hasAccount(otherBackup,account) && PhotosEvidence.otherAccount(otherBackup,account),
+                "Pixel 1 backup settings with another account");
+
         java.util.List<String> menu=Arrays.asList(account,account+" 계정으로 로그인함","닫기","홍길동",
                 "Google 계정 관리","15GB 중 0% 사용","백업","백업 완료","포토 설정","고객센터");
         require(PhotosEvidence.accountMenu(menu), "Photos 8.2 account menu");

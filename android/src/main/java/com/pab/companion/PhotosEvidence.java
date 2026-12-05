@@ -23,6 +23,9 @@ final class PhotosEvidence {
             "^(?:not backed up|back up now|backing up|uploading|storage saver|high quality|express|"
             + "백업되지\\s*않음|백업되지\\s*않았습니다|지금\\s*백업|업로드\\s*중|백업\\s*중|저장용량\\s*절약|고화질|빠른\\s*백업)(?=$|[\\s(:.)])");
 
+    private static final Pattern LIBRARY_BUSY = Pattern.compile(
+            "백업\\s*중|업로드\\s*중|남음|대기\\s*중|일시\\s*중지|backing up|uploading|\\bleft\\b|waiting|paused");
+
     private PhotosEvidence() {}
 
     static String clean(CharSequence raw) {
@@ -38,7 +41,9 @@ final class PhotosEvidence {
     private static boolean accountLabel(String text) {
         return text.equals("backup account") || text.equals("account & storage")
                 || text.equals("account and storage") || text.equals("백업 계정")
-                || text.equals("계정 및 저장용량") || text.equals("계정 및 스토리지");
+                || text.equals("계정 및 저장용량") || text.equals("계정 및 스토리지")
+                // Photos 8.2 backup settings on a Pixel: the status heading sits right above the backup account.
+                || text.equals("백업 사용 중") || text.equals("backup is on");
     }
 
     private static boolean explicitAccount(String text) {
@@ -89,6 +94,26 @@ final class PhotosEvidence {
             String text=normal(label);
             if (text.equals("manage your google account") || text.equals("google 계정 관리")) return true;
         }
+        return false;
+    }
+
+    /**
+     * Photos' own status for the whole backup: "백업 완료" on the home screen or under the account menu's
+     * Backup card, with nothing on screen saying it is still backing up or waiting.
+     */
+    static boolean libraryComplete(Collection<String> labels) {
+        boolean complete=false;
+        for (String label : labels) {
+            String text=normal(label);
+            if (LIBRARY_BUSY.matcher(text).find()) return false;
+            if (text.equals("백업 완료") || text.equals("backup complete")) complete=true;
+        }
+        return complete;
+    }
+
+    /** Photos says it is still backing up, uploading or waiting (for Wi-Fi, charging, ...). */
+    static boolean libraryBusy(Collection<String> labels) {
+        for (String label : labels) if (LIBRARY_BUSY.matcher(normal(label)).find()) return true;
         return false;
     }
 

@@ -83,20 +83,63 @@ final class Link {
                 try { socket.send(new DatagramPacket(request, request.length, target, port)); }
                 catch (IOException ignored) { /* try the other interfaces */ }
             }
-            long until = System.currentTimeMillis() + 3000;
-            byte[] buffer = new byte[256];
-            while (System.currentTimeMillis() < until) {
-                DatagramPacket answer = new DatagramPacket(buffer, buffer.length);
-                try { socket.receive(answer); } catch (SocketTimeoutException timeout) { break; }
-                String reply = new String(answer.getData(), 0, answer.getLength(), StandardCharsets.US_ASCII);
-                if (reply.equals(expected) && answer.getAddress() instanceof Inet4Address) {
-                    return answer.getAddress().getHostAddress();
-                }
+            String host = answer(socket, expected);
+            if (host != null) return host;
+            // Some Wi-Fi networks drop broadcasts between devices: ask each address of the local subnet directly.
+            int sent = 0;
+            for (InetAddress target : subnetHosts()) {
+                try { socket.send(new DatagramPacket(request, request.length, target, port)); }
+                catch (IOException ignored) { /* a full send buffer drops one probe; the next round asks again */ }
+                if (++sent % 64 == 0) Thread.sleep(5);
             }
+            return answer(socket, expected);
         } catch (IOException ignored) {
             // No network: the next attempt asks again.
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
         }
         return null;
+    }
+
+    /** Waits up to 3 s for the exact reply of the pinned PC and returns its address. */
+    private static String answer(DatagramSocket socket, String expected) throws IOException {
+        long until = System.currentTimeMillis() + 3000;
+        byte[] buffer = new byte[256];
+        while (System.currentTimeMillis() < until) {
+            DatagramPacket answer = new DatagramPacket(buffer, buffer.length);
+            try { socket.receive(answer); } catch (SocketTimeoutException timeout) { break; }
+            String reply = new String(answer.getData(), 0, answer.getLength(), StandardCharsets.US_ASCII);
+            if (reply.equals(expected) && answer.getAddress() instanceof Inet4Address) {
+                return answer.getAddress().getHostAddress();
+            }
+        }
+        return null;
+    }
+
+    /** Every other address of this phone's IPv4 subnets, for subnets of at most 1024 addresses (/22 or smaller). */
+    private static List<InetAddress> subnetHosts() throws IOException {
+        List<InetAddress> hosts = new ArrayList<>();
+        Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+        while (interfaces != null && interfaces.hasMoreElements()) {
+            NetworkInterface network = interfaces.nextElement();
+            if (!network.isUp() || network.isLoopback()) continue;
+            for (InterfaceAddress address : network.getInterfaceAddresses()) {
+                if (!(address.getAddress() instanceof Inet4Address)) continue;
+                int prefix = address.getNetworkPrefixLength();
+                if (prefix < 22 || prefix > 30) continue;
+                byte[] own = address.getAddress().getAddress();
+                int self = ((own[0] & 0xff) << 24) | ((own[1] & 0xff) << 16) | ((own[2] & 0xff) << 8) | (own[3] & 0xff);
+                int mask = -1 << (32 - prefix);
+                int base = self & mask, size = 1 << (32 - prefix);
+                for (int i = 1; i < size - 1; i++) {
+                    int value = base + i;
+                    if (value == self) continue;
+                    hosts.add(InetAddress.getByAddress(new byte[]{(byte) (value >>> 24), (byte) (value >>> 16),
+                            (byte) (value >>> 8), (byte) value}));
+                }
+            }
+        }
+        return hosts;
     }
 
     private static List<InetAddress> broadcastTargets() throws IOException {
